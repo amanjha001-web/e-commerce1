@@ -1,56 +1,98 @@
 import { useDispatch, useSelector } from "react-redux";
-import { useCallback } from "react";
+import { useCallback, useContext } from "react";
+import { UNSAFE_LocationContext } from "react-router-dom";
 
 import {
   login,
   logout,
   register,
   getCurrentUser,
+  restorePortalSession,
   updateProfile,
   forgotPassword,
   resetPassword,
   updateUser,
+  clearError,
+  selectPortalSession,
 } from "../store/slices/authSlice";
+import {
+  getCurrentBrowserPortal,
+  getPortalFromPathname,
+  normalizePortal,
+} from "../utils/authSession";
 
-const useAuth = () => {
+export const useAuth = (portalOverride = null) => {
   const dispatch = useDispatch();
+  const locationCtx = useContext(UNSAFE_LocationContext);
+
+  const activePortal =
+    normalizePortal(portalOverride) ||
+    (locationCtx?.location
+      ? getPortalFromPathname(
+          locationCtx.location.pathname,
+          locationCtx.location.search,
+        )
+      : getCurrentBrowserPortal());
+
+  const session = useSelector((state) =>
+    selectPortalSession(state, activePortal),
+  );
 
   const {
-    user,
-    isAuthenticated,
-    loading,
-    updatingProfile,
-    error,
-    accessToken,
-  } = useSelector((state) => state.auth);
+    user = null,
+    isAuthenticated = false,
+    loading = false,
+    initializing = false,
+    hydrated = false,
+    updatingProfile = false,
+    error = null,
+    accessToken = null,
+  } = session || {};
 
-  // Login
   const handleLogin = useCallback(
     (credentials) => {
-      return dispatch(login(credentials));
+      const targetPortal =
+        normalizePortal(credentials?.portal || credentials?.role) ||
+        activePortal;
+      return dispatch(login({ ...credentials, portal: targetPortal }));
     },
-    [dispatch],
+    [dispatch, activePortal],
   );
 
-  // Register
   const handleRegister = useCallback(
     (userData) => {
-      return dispatch(register(userData));
+      const targetPortal =
+        normalizePortal(userData?.portal || userData?.role) || activePortal;
+      return dispatch(register({ ...userData, portal: targetPortal }));
     },
-    [dispatch],
+    [dispatch, activePortal],
   );
 
-  // Logout
-  const handleLogout = useCallback(() => {
-    return dispatch(logout());
-  }, [dispatch]);
+  const handleLogout = useCallback(
+    (targetPortal = activePortal) => {
+      return dispatch(logout(normalizePortal(targetPortal) || activePortal));
+    },
+    [dispatch, activePortal],
+  );
 
-  // Get Current User
-  const handleGetCurrentUser = useCallback(() => {
-    return dispatch(getCurrentUser());
-  }, [dispatch]);
+  const handleGetCurrentUser = useCallback(
+    (targetPortal = activePortal) => {
+      return dispatch(
+        getCurrentUser(normalizePortal(targetPortal) || activePortal),
+      );
+    },
+    [dispatch, activePortal],
+  );
 
-  // Update Profile
+  const handleRestoreSession = useCallback(
+    (targetPortal = activePortal) => {
+      return dispatch(
+        restorePortalSession(normalizePortal(targetPortal) || activePortal),
+      );
+    },
+    [dispatch, activePortal],
+  );
+
   const handleUpdateProfile = useCallback(
     (userData) => {
       return dispatch(updateProfile(userData));
@@ -60,12 +102,11 @@ const useAuth = () => {
 
   const handleUpdateUser = useCallback(
     (userData) => {
-      return dispatch(updateUser(userData));
+      return dispatch(updateUser({ ...userData, _portal: activePortal }));
     },
-    [dispatch],
+    [dispatch, activePortal],
   );
 
-  // Forgot Password
   const handleForgotPassword = useCallback(
     (email) => {
       return dispatch(forgotPassword(email)).unwrap();
@@ -73,7 +114,6 @@ const useAuth = () => {
     [dispatch],
   );
 
-  // Reset Password
   const handleResetPassword = useCallback(
     ({ token, password, confirmPassword }) => {
       return dispatch(
@@ -87,10 +127,20 @@ const useAuth = () => {
     [dispatch],
   );
 
+  const handleClearError = useCallback(
+    (targetPortal = activePortal) => {
+      return dispatch(clearError(targetPortal));
+    },
+    [dispatch, activePortal],
+  );
+
   return {
+    portal: activePortal,
     user,
     isAuthenticated,
     loading,
+    initializing,
+    hydrated,
     updatingProfile,
     error,
     accessToken,
@@ -99,8 +149,10 @@ const useAuth = () => {
     register: handleRegister,
     logout: handleLogout,
     getCurrentUser: handleGetCurrentUser,
+    restoreSession: handleRestoreSession,
     updateProfile: handleUpdateProfile,
     updateUser: handleUpdateUser,
+    clearError: handleClearError,
 
     forgotPassword: handleForgotPassword,
     resetPassword: handleResetPassword,

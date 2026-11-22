@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import * as orderController from '../../controllers/customer/order.controller.js';
 import { authenticate } from '../../middlewares/auth.middleware.js';
+import { requireCustomer } from '../../middlewares/role.middleware.js';
 import { validate } from '../../middlewares/validate.middleware.js';
 import {
   createOrderSchema,
@@ -10,7 +11,7 @@ import {
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, requireCustomer);
 
 router.post('/', validate({ body: createOrderSchema }), orderController.createOrder);
 router.get('/my-orders', orderController.getMyOrders);

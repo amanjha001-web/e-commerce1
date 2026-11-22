@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { useDispatch, useSelector } from "react-redux";
 import { useNavigate, Link } from "react-router-dom";
 import {
   Bell,
@@ -9,7 +8,8 @@ import {
   UserRound,
 } from "lucide-react";
 
-import { logout } from "../../store/slices/authSlice";
+import useAuth from "../../hooks/useAuth";
+import { AUTH_PORTALS } from "../../utils/authSession";
 
 const VendorHeader = ({
   vendor,
@@ -20,10 +20,9 @@ const VendorHeader = ({
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
-  const dispatch = useDispatch();
   const navigate = useNavigate();
 
-  const { user } = useSelector((state) => state.auth);
+  const { user, logout } = useAuth(AUTH_PORTALS.VENDOR);
 
   const currentVendor = vendor || user || {};
 
@@ -56,9 +55,9 @@ const VendorHeader = ({
     setShowProfileMenu(false);
 
     try {
-      await dispatch(logout());
+      await logout(AUTH_PORTALS.VENDOR);
     } finally {
-      navigate("/", { replace: true });
+      navigate("/login?role=vendor", { replace: true });
       setLoggingOut(false);
     }
   };

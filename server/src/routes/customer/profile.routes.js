@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import * as profileController from '../../controllers/customer/profile.controller.js';
 import { authenticate } from '../../middlewares/auth.middleware.js';
+import { requireCustomer } from '../../middlewares/role.middleware.js';
 import { upload } from '../../middlewares/upload.middleware.js';
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, requireCustomer);
 
 router.get('/', profileController.getProfile);
 router.get('/profile', profileController.getProfile);

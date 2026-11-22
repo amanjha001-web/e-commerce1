@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import * as cartController from '../../controllers/customer/cart.controller.js';
 import { authenticate } from '../../middlewares/auth.middleware.js';
+import { requireCustomer } from '../../middlewares/role.middleware.js';
 import { validate } from '../../middlewares/validate.middleware.js';
 import {
   addToCartSchema,
@@ -10,7 +11,7 @@ import {
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, requireCustomer);
 
 router.get('/', cartController.getCart);
 router.post('/', validate({ body: addToCartSchema }), cartController.addToCart);

@@ -1,50 +1,115 @@
 import { authService } from '../../services/common/auth.service.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { ApiResponse } from '../../utils/apiResponse.js';
+import {
+  AUTH_PORTALS,
+  getClearRefreshCookieOptions,
+  getRefreshCookieName,
+  getRefreshCookieOptions,
+  normalizePortal,
+  roleToPortal,
+} from '../../utils/token.utils.js';
+
+const extractRequestMeta = (req) => ({
+  userAgent: req.headers?.['user-agent'] || '',
+  ipAddress: req.ip || req.socket?.remoteAddress || '',
+});
+
+const resolveRequestPortal = (req) =>
+  normalizePortal(
+    req.body?.portal ||
+      req.query?.portal ||
+      req.headers?.['x-auth-portal'] ||
+      req.body?.role ||
+      req.authPortal ||
+      (req.user?.role ? roleToPortal(req.user.role) : null)
+  );
+
+const findPortalRefreshCookie = (cookies = {}) => {
+  for (const portal of Object.values(AUTH_PORTALS)) {
+    const cookieName = getRefreshCookieName(portal);
+    if (cookies?.[cookieName]) {
+      return { portal, token: cookies[cookieName] };
+    }
+  }
+  return { portal: null, token: null };
+};
 
 export const register = asyncHandler(async (req, res) => {
-  const result = await authService.register(req.body);
+  const result = await authService.register(req.body, extractRequestMeta(req));
 
-  res.cookie('refreshToken', result.refreshToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
+  const cookieName = getRefreshCookieName(result.portal);
+  res.cookie(cookieName, result.refreshToken, getRefreshCookieOptions(req));
 
-  return ApiResponse.created(res, result, 'Registration successful. Verification code sent to email.');
+  return ApiResponse.created(
+    res,
+    result,
+    'Registration successful. Verification code sent to email.'
+  );
 });
 
 export const login = asyncHandler(async (req, res) => {
-  const result = await authService.login(req.body);
+  const result = await authService.login(req.body, extractRequestMeta(req));
 
-  res.cookie('refreshToken', result.refreshToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
+  const cookieName = getRefreshCookieName(result.portal);
+  res.cookie(cookieName, result.refreshToken, getRefreshCookieOptions(req));
 
   return ApiResponse.success(res, result, 'Login successful');
 });
 
 export const logout = asyncHandler(async (req, res) => {
-  await authService.logout(req.user?._id);
-  res.clearCookie('refreshToken');
-  res.clearCookie('accessToken');
-  return ApiResponse.success(res, null, 'Logged out successfully');
+  const requestedPortal = resolveRequestPortal(req);
+  const targetPortal = requestedPortal || AUTH_PORTALS.CUSTOMER;
+  const portalCookieName = getRefreshCookieName(targetPortal);
+  const refreshToken =
+    req.cookies?.[portalCookieName] ||
+    req.body?.refreshToken ||
+    (!requestedPortal ? req.cookies?.refreshToken : null);
+
+  await authService.logout({
+    userId: req.user?._id || null,
+    sessionId: req.authSessionId || null,
+    refreshToken,
+    portal: requestedPortal || (req.user?.role ? roleToPortal(req.user.role) : null),
+  });
+
+  const clearOptions = getClearRefreshCookieOptions(req);
+  res.clearCookie(portalCookieName, clearOptions);
+
+  // Only clear legacy shared cookies if no isolated portal was requested or logging out legacy cookie
+  if (!requestedPortal || req.cookies?.refreshToken) {
+    res.clearCookie('refreshToken', clearOptions);
+    res.clearCookie('accessToken', clearOptions);
+  }
+
+  return ApiResponse.success(res, { portal: targetPortal }, 'Logged out successfully');
 });
 
 export const refreshToken = asyncHandler(async (req, res) => {
-  const token = req.cookies?.refreshToken || req.body?.refreshToken;
-  const result = await authService.refreshToken(token);
+  let requestedPortal = resolveRequestPortal(req);
+  let token = null;
 
-  res.cookie('refreshToken', result.refreshToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
+  if (requestedPortal) {
+    const cookieName = getRefreshCookieName(requestedPortal);
+    token = req.cookies?.[cookieName] || req.body?.refreshToken || null;
+  } else if (req.body?.refreshToken) {
+    token = req.body.refreshToken;
+  } else if (req.cookies?.refreshToken) {
+    token = req.cookies.refreshToken;
+  } else {
+    const fallback = findPortalRefreshCookie(req.cookies);
+    requestedPortal = fallback.portal;
+    token = fallback.token;
+  }
+
+  const result = await authService.refreshToken(
+    token,
+    requestedPortal,
+    extractRequestMeta(req)
+  );
+
+  const cookieName = getRefreshCookieName(result.portal);
+  res.cookie(cookieName, result.refreshToken, getRefreshCookieOptions(req));
 
   return ApiResponse.success(res, result, 'Token refreshed successfully');
 });
@@ -52,6 +117,12 @@ export const refreshToken = asyncHandler(async (req, res) => {
 export const getCurrentUser = asyncHandler(async (req, res) => {
   const user = await authService.getCurrentUser(req.user._id);
   return ApiResponse.success(res, user, 'Current user retrieved');
+});
+
+export const getActiveSessions = asyncHandler(async (req, res) => {
+  const requestedPortal = resolveRequestPortal(req);
+  const sessions = await authService.getActiveSessions(req.user._id, requestedPortal);
+  return ApiResponse.success(res, { sessions }, 'Active sessions retrieved');
 });
 
 export const sendVerificationOTP = asyncHandler(async (req, res) => {
@@ -82,19 +153,19 @@ export const resetPassword = asyncHandler(async (req, res) => {
 });
 
 export const changePassword = asyncHandler(async (req, res) => {
-  const result = await authService.changePassword(req.user._id, req.body);
+  const result = await authService.changePassword(
+    req.user._id,
+    req.body,
+    req.authSessionId || null
+  );
   return ApiResponse.success(res, result, result.message);
 });
 
 export const googleLogin = asyncHandler(async (req, res) => {
-  const result = await authService.googleLogin(req.body);
+  const result = await authService.googleLogin(req.body, extractRequestMeta(req));
 
-  res.cookie('refreshToken', result.refreshToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
+  const cookieName = getRefreshCookieName(result.portal);
+  res.cookie(cookieName, result.refreshToken, getRefreshCookieOptions(req));
 
   return ApiResponse.success(res, result, 'Google login successful');
 });

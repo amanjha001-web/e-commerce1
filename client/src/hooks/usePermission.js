@@ -1,6 +1,6 @@
 import { useMemo } from "react";
-import { useSelector } from "react-redux";
 
+import useAuth from "./useAuth";
 import {
   hasPermission,
   hasAnyPermission,
@@ -10,17 +10,15 @@ import {
   isCustomer,
 } from "../utils/permissions";
 
-const usePermission = () => {
-  const user = useSelector((state) => state.auth.user);
+const usePermission = (portalOverride = null) => {
+  const { user } = useAuth(portalOverride);
 
-  const role = user?.role || null;
+  const rawRole = user?.role || null;
+  const role = rawRole === "customer" ? "user" : rawRole;
 
   const checkPermission = useMemo(
     () => (permission) => {
-      if (!role) {
-        return false;
-      }
-
+      if (!role) return false;
       return hasPermission(role, permission);
     },
     [role],
@@ -28,10 +26,7 @@ const usePermission = () => {
 
   const checkAnyPermission = useMemo(
     () => (permissions) => {
-      if (!role) {
-        return false;
-      }
-
+      if (!role) return false;
       return hasAnyPermission(role, permissions);
     },
     [role],
@@ -39,17 +34,14 @@ const usePermission = () => {
 
   const checkAllPermissions = useMemo(
     () => (permissions) => {
-      if (!role) {
-        return false;
-      }
-
+      if (!role) return false;
       return hasAllPermissions(role, permissions);
     },
     [role],
   );
 
   return {
-    role,
+    role: rawRole,
 
     hasPermission: checkPermission,
     hasAnyPermission: checkAnyPermission,

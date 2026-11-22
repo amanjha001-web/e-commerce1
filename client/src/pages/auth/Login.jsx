@@ -37,12 +37,11 @@ const Login = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
-  const { login, loading, error } = useAuth();
-
   const [socialLoading, setSocialLoading] = useState(false);
   const [roleError, setRoleError] = useState("");
 
   const requestedRole = normalizeRole(searchParams.get("role") || "customer");
+  const { login, loading, error } = useAuth(requestedRole);
 
   const loginTitles = {
     customer: "Customer Login",
@@ -68,6 +67,7 @@ const Login = () => {
       const result = await login({
         ...credentials,
         role: requestedRole,
+        portal: requestedRole,
       });
 
       if (result?.meta?.requestStatus !== "fulfilled") {
@@ -111,7 +111,8 @@ const Login = () => {
     setSocialLoading(true);
 
     try {
-      console.log(`Continue with ${provider}`);
+      // Provider OAuth callback integration point
+      return Boolean(provider);
     } finally {
       setSocialLoading(false);
     }

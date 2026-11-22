@@ -9,6 +9,10 @@ import { fetchCart } from "../../store/slices/cartThunk.js";
 import notificationService from "../../services/notification.service";
 import { setUnreadCount } from "../../store/slices/notificationSlice";
 
+import { AUTH_PORTALS, getPortalLoginPath } from "../../utils/authSession";
+import { clearCart } from "../../store/slices/cartSlice";
+import { clearWishlist } from "../../store/slices/wishlistSlice";
+
 const Navbar = ({
   logo,
   navItems = [],
@@ -20,7 +24,7 @@ const Navbar = ({
   const navigate = useNavigate();
   const dispatch = useDispatch();
 
-  const { user, isAuthenticated, logout } = useAuth();
+  const { user, isAuthenticated, portal, logout } = useAuth();
 
   const [accountOpen, setAccountOpen] = useState(false);
 
@@ -99,14 +103,23 @@ const Navbar = ({
 
   const handleLogout = async () => {
     try {
-      const result = await logout();
+      const result = await logout(portal);
+
+      if (portal === AUTH_PORTALS.CUSTOMER) {
+        dispatch(clearCart());
+        dispatch(clearWishlist());
+      }
+      dispatch(setUnreadCount(0));
 
       if (result?.meta?.requestStatus === "fulfilled") {
         toast.success(result?.payload?.message || "Logged out successfully");
       }
     } finally {
       closeAccount();
-      navigate("/", { replace: true });
+      navigate(
+        portal === AUTH_PORTALS.CUSTOMER ? "/" : getPortalLoginPath(portal),
+        { replace: true },
+      );
     }
   };
 

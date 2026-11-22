@@ -1,4 +1,11 @@
 import axios from "axios";
+import {
+  clearPortalSession,
+  broadcastPortalAuthEvent,
+  readPortalSession,
+  resolveRequestPortal,
+  writePortalSession,
+} from "../utils/authSession";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:5000/api/v1";
@@ -11,36 +18,170 @@ const api = axios.create({
   },
 });
 
+// In-memory access tokens keyed strictly by portal (`admin`, `vendor`, `customer`)
+const inMemoryTokens = {
+  admin: null,
+  vendor: null,
+  customer: null,
+};
+
+// Single-flight in-progress refresh promise per portal to prevent duplicate concurrent refreshes
+const refreshPromises = {
+  admin: null,
+  vendor: null,
+  customer: null,
+};
+
+let authSyncHandlers = {
+  onPortalRefreshed: null,
+  onPortalCleared: null,
+};
+
+export const registerAuthSyncHandlers = (handlers = {}) => {
+  authSyncHandlers = {
+    ...authSyncHandlers,
+    ...handlers,
+  };
+};
+
+export const getPortalAccessToken = (portal = "customer") => {
+  if (inMemoryTokens[portal]) {
+    return inMemoryTokens[portal];
+  }
+  const stored = readPortalSession(portal);
+  if (stored?.accessToken) {
+    inMemoryTokens[portal] = stored.accessToken;
+    return stored.accessToken;
+  }
+  return null;
+};
+
+export const setPortalAccessToken = (portal, token, user = null) => {
+  if (!portal || !(portal in inMemoryTokens)) return;
+  inMemoryTokens[portal] = token || null;
+  if (token && user) {
+    writePortalSession(portal, { accessToken: token, user });
+  }
+};
+
+export const clearPortalAccessState = (portal) => {
+  if (!portal || !(portal in inMemoryTokens)) return;
+  inMemoryTokens[portal] = null;
+  clearPortalSession(portal);
+};
+
+const PUBLIC_CREDENTIAL_AUTH_PATHS = [
+  "/auth/login",
+  "/auth/register",
+  "/auth/forgot-password",
+  "/auth/reset-password",
+  "/auth/verify-otp",
+  "/auth/verify-email",
+  "/auth/send-verification-otp",
+  "/auth/check-username",
+  "/auth/check-email",
+  "/auth/google",
+  "/auth/refresh-token",
+];
+
+const isCredentialOrRefreshUrl = (url = "") => {
+  const lower = String(url || "").toLowerCase();
+  return PUBLIC_CREDENTIAL_AUTH_PATHS.some((path) => lower.includes(path));
+};
+
+export const refreshPortalSessionRequest = async (portal = "customer") => {
+  const targetPortal = portal in inMemoryTokens ? portal : "customer";
+
+  if (refreshPromises[targetPortal]) {
+    return refreshPromises[targetPortal];
+  }
+
+  refreshPromises[targetPortal] = (async () => {
+    try {
+      const response = await axios.post(
+        `${API_BASE_URL}/auth/refresh-token`,
+        { portal: targetPortal },
+        {
+          withCredentials: true,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Auth-Portal": targetPortal,
+          },
+        },
+      );
+
+      const payload = response.data?.data ?? response.data;
+      const newAccessToken = payload?.accessToken;
+      const resolvedUser = payload?.user || readPortalSession(targetPortal)?.user;
+
+      if (!newAccessToken) {
+        throw new Error("New access token not received.");
+      }
+
+      inMemoryTokens[targetPortal] = newAccessToken;
+      if (resolvedUser) {
+        writePortalSession(targetPortal, {
+          accessToken: newAccessToken,
+          user: resolvedUser,
+        });
+      }
+
+      authSyncHandlers.onPortalRefreshed?.({
+        portal: targetPortal,
+        accessToken: newAccessToken,
+        user: resolvedUser || null,
+      });
+
+      return {
+        portal: targetPortal,
+        accessToken: newAccessToken,
+        user: resolvedUser || null,
+      };
+    } catch (refreshError) {
+      clearPortalAccessState(targetPortal);
+      authSyncHandlers.onPortalCleared?.({ portal: targetPortal });
+      broadcastPortalAuthEvent("PORTAL_LOGOUT", targetPortal);
+      throw refreshError;
+    } finally {
+      refreshPromises[targetPortal] = null;
+    }
+  })();
+
+  return refreshPromises[targetPortal];
+};
+
 // ==============================
 // REQUEST INTERCEPTOR
 // ==============================
 api.interceptors.request.use(
   (config) => {
-    const accessToken = localStorage.getItem("accessToken");
+    const portal = resolveRequestPortal(config.url, config);
+    config._portal = portal;
 
-    if (accessToken) {
-      config.headers.Authorization = `Bearer ${accessToken}`;
+    config.headers = config.headers || {};
+    config.headers["X-Auth-Portal"] = portal;
+
+    if (!isCredentialOrRefreshUrl(config.url)) {
+      const accessToken = getPortalAccessToken(portal);
+      if (accessToken) {
+        config.headers.Authorization = `Bearer ${accessToken}`;
+        config._sentAccessToken = accessToken;
+      }
     }
 
     return config;
   },
-  (error) => {
-    return Promise.reject(error);
-  },
+  (error) => Promise.reject(error),
 );
 
 // ==============================
 // RESPONSE INTERCEPTOR
 // ==============================
 api.interceptors.response.use(
-  (response) => {
-    return response;
-  },
-
+  (response) => response,
   async (error) => {
     const originalRequest = error.config;
 
-    // Network error
     if (!error.response) {
       return Promise.reject({
         message: "Network error. Please check your connection.",
@@ -48,57 +189,43 @@ api.interceptors.response.use(
       });
     }
 
-    // Don't retry refresh-token request itself
-    const isRefreshRequest = originalRequest?.url?.includes(
-      "/auth/refresh-token",
-    );
+    const portal =
+      originalRequest?._portal ||
+      resolveRequestPortal(originalRequest?.url, originalRequest);
 
-    // Access token expired
+    const isLogoutRequest = String(originalRequest?.url || "")
+      .toLowerCase()
+      .includes("/auth/logout");
+
     if (
       error.response.status === 401 &&
-      !originalRequest?._retry &&
-      !isRefreshRequest
+      originalRequest &&
+      !originalRequest._retry &&
+      !isCredentialOrRefreshUrl(originalRequest.url) &&
+      !isLogoutRequest
     ) {
       originalRequest._retry = true;
 
       try {
-        const storedRefreshToken = localStorage.getItem("refreshToken");
-        const refreshResponse = await axios.post(
-          `${API_BASE_URL}/auth/refresh-token`,
-          { refreshToken: storedRefreshToken },
-          {
-            withCredentials: true,
-          },
-        );
-
-        const newAccessToken =
-          refreshResponse.data?.data?.accessToken ||
-          refreshResponse.data?.accessToken;
-        const newRefreshToken =
-          refreshResponse.data?.data?.refreshToken ||
-          refreshResponse.data?.refreshToken;
-
-        if (!newAccessToken) {
-          throw new Error("New access token not received.");
+        const latestToken = getPortalAccessToken(portal);
+        if (
+          latestToken &&
+          originalRequest._sentAccessToken &&
+          latestToken !== originalRequest._sentAccessToken
+        ) {
+          originalRequest.headers = originalRequest.headers || {};
+          originalRequest.headers.Authorization = `Bearer ${latestToken}`;
+          originalRequest.headers["X-Auth-Portal"] = portal;
+          return api(originalRequest);
         }
 
-        // Save new token
-        localStorage.setItem("accessToken", newAccessToken);
-        if (newRefreshToken) {
-          localStorage.setItem("refreshToken", newRefreshToken);
-        }
+        const refreshed = await refreshPortalSessionRequest(portal);
+        originalRequest.headers = originalRequest.headers || {};
+        originalRequest.headers.Authorization = `Bearer ${refreshed.accessToken}`;
+        originalRequest.headers["X-Auth-Portal"] = portal;
 
-        // Attach new token to failed request
-        originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
-
-        // Retry original request
         return api(originalRequest);
       } catch (refreshError) {
-        // Refresh failed -> clear local auth
-        localStorage.removeItem("accessToken");
-        localStorage.removeItem("refreshToken");
-        localStorage.removeItem("user");
-
         return Promise.reject(refreshError);
       }
     }

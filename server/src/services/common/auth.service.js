@@ -1,4 +1,7 @@
+import crypto from 'crypto';
+import mongoose from 'mongoose';
 import { User } from '../../models/User.model.js';
+import { AuthSession } from '../../models/AuthSession.model.js';
 import { ApiError } from '../../utils/apiError.js';
 import {
   hashPassword,
@@ -11,6 +14,9 @@ import {
   generateAccessToken,
   generateRefreshToken,
   verifyRefreshToken,
+  normalizePortal,
+  roleToPortal,
+  parseDurationToMs,
 } from '../../utils/token.utils.js';
 import { sanitizeUser } from '../../utils/helpers.js';
 import { sendOtpEmail, sendWelcomeEmail, sendPasswordResetEmail } from '../../integrations/email/email.client.js';
@@ -19,10 +25,91 @@ import { env } from '../../config/env.js';
 import { ROLES } from '../../constants/roles.constant.js';
 import { notificationService } from './notification.service.js';
 
+const isSessionModelQueryable = (method = 'findOne') =>
+  mongoose.connection?.readyState === 1 || Boolean(AuthSession?.[method]?.mock);
+
+const buildSessionExpiry = () =>
+  new Date(
+    Date.now() + parseDurationToMs(env.JWT_REFRESH_EXPIRES_IN, 7 * 24 * 60 * 60 * 1000)
+  );
+
+const verifyPortalAuthorization = (userRole, requestedScope) => {
+  if (!requestedScope) return;
+  const expectedPortal = normalizePortal(requestedScope);
+  if (!expectedPortal) {
+    throw ApiError.forbidden(`Access denied: Invalid login portal '${requestedScope}'`);
+  }
+  const actualPortal = roleToPortal(userRole);
+  if (actualPortal !== expectedPortal) {
+    throw ApiError.forbidden(
+      `Access denied: You do not have permission to log in through the ${expectedPortal} portal`
+    );
+  }
+};
+
 export class AuthService {
-  async register(payload) {
+  async issuePortalSessionTokens(user, meta = {}) {
+    const portal = roleToPortal(user.role);
+    const sessionId = crypto.randomBytes(16).toString('hex');
+    const tokenFamily = crypto.randomBytes(12).toString('hex');
+    const tokenJti = crypto.randomBytes(8).toString('hex');
+
+    const accessToken = generateAccessToken({
+      id: user._id,
+      role: user.role,
+      sid: sessionId,
+      portal,
+    });
+    const refreshToken = generateRefreshToken({
+      id: user._id,
+      role: user.role,
+      sid: sessionId,
+      portal,
+      jti: tokenJti,
+    });
+
+    const refreshTokenHash = hashToken(refreshToken);
+
+    if (isSessionModelQueryable('create')) {
+      await AuthSession.create({
+        sessionId,
+        userId: user._id,
+        portal,
+        role: user.role,
+        tokenFamily,
+        refreshTokenHash,
+        userAgent: String(meta.userAgent || '').slice(0, 300),
+        ipAddress: String(meta.ipAddress || '').slice(0, 64),
+        expiresAt: buildSessionExpiry(),
+        lastUsedAt: new Date(),
+      });
+    }
+
+    return { accessToken, refreshToken, portal, sessionId };
+  }
+
+  async revokeAllUserSessions(userId, reason = 'security_revocation', excludeSessionId = null) {
+    if (!userId) return;
+    if (isSessionModelQueryable('updateMany')) {
+      const filter = {
+        userId,
+        isRevoked: false,
+        ...(excludeSessionId ? { sessionId: { $ne: excludeSessionId } } : {}),
+      };
+      await AuthSession.updateMany(filter, {
+        $set: {
+          isRevoked: true,
+          revokedAt: new Date(),
+          revokedReason: reason,
+        },
+      }).catch(() => {});
+    }
+    await User.findByIdAndUpdate(userId, { refreshToken: null }).catch(() => {});
+  }
+
+  async register(payload, meta = {}) {
     const name = payload.fullName || payload.name;
-    const { email, password, phone, username, role } = payload;
+    const { email, password, phone, username, role, portal } = payload;
     const confirmPassword = payload.confirmPassword ?? payload.conformPassword;
 
     if (confirmPassword !== undefined && confirmPassword !== null && confirmPassword !== '') {
@@ -52,11 +139,12 @@ export class AuthService {
     const otpExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
 
     let assignedRole = ROLES.USER;
-    if (role) {
-      const normalizedRole = String(role).trim().toLowerCase();
-      if (normalizedRole === 'vendor' || normalizedRole === 'seller') {
+    const requestedScope = role || portal;
+    if (requestedScope) {
+      const normalizedScope = normalizePortal(requestedScope);
+      if (normalizedScope === 'vendor') {
         assignedRole = ROLES.VENDOR;
-      } else if (normalizedRole === 'user' || normalizedRole === 'customer') {
+      } else if (normalizedScope === 'customer') {
         assignedRole = ROLES.USER;
       }
     }
@@ -77,10 +165,8 @@ export class AuthService {
     sendOtpEmail(user.email, user.name, otp).catch(() => {});
     sendWelcomeEmail(user.email, user.name).catch(() => {});
 
-    const accessToken = generateAccessToken({ id: user._id, role: user.role });
-    const refreshToken = generateRefreshToken({ id: user._id, role: user.role });
-
-    user.refreshToken = refreshToken;
+    const tokens = await this.issuePortalSessionTokens(user, meta);
+    user.refreshToken = hashToken(tokens.refreshToken);
     await user.save();
 
     notificationService
@@ -89,18 +175,20 @@ export class AuthService {
         title: 'Welcome to ShopSphere!',
         message: `Hi ${user.name}, welcome to ShopSphere. Explore curated products and exclusive deals.`,
         type: 'system',
-        link: '/products',
+        link: tokens.portal === 'vendor' ? '/vendor' : '/products',
       })
       .catch(() => {});
 
     return {
       user: sanitizeUser(user),
-      accessToken,
-      refreshToken,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      portal: tokens.portal,
+      sessionId: tokens.sessionId,
     };
   }
 
-  async login({ email, password, role }) {
+  async login({ email, password, role, portal }, meta = {}) {
     const user = await User.findOne({ email: email.toLowerCase() })
       .select('+password +refreshToken')
       .populate('vendorId');
@@ -122,25 +210,11 @@ export class AuthService {
       throw ApiError.unauthorized('Invalid email or password');
     }
 
-    // If role is provided in request body, verify role authorization
-    if (role) {
-      const reqRole = String(role).trim().toLowerCase().replace(/[\s-]+/g, '_');
-      const userRole = String(user.role).trim().toLowerCase();
+    const requestedScope = portal || role;
+    verifyPortalAuthorization(user.role, requestedScope);
 
-      const isCustomer = (reqRole === 'customer' || reqRole === 'user') && (userRole === 'user' || userRole === 'customer');
-      const isVendor = (reqRole === 'vendor' || reqRole === 'seller') && userRole === 'vendor';
-      const isAdmin = (reqRole === 'admin' || reqRole === 'super_admin') && (userRole === 'admin' || userRole === 'super_admin');
-      const isDirectMatch = reqRole === userRole;
+    const tokens = await this.issuePortalSessionTokens(user, meta);
 
-      if (!isCustomer && !isVendor && !isAdmin && !isDirectMatch) {
-        throw ApiError.forbidden(`Access denied: You do not have permission to log in as ${role}`);
-      }
-    }
-
-    const accessToken = generateAccessToken({ id: user._id, role: user.role });
-    const refreshToken = generateRefreshToken({ id: user._id, role: user.role });
-
-    user.refreshToken = refreshToken;
     user.lastLogin = new Date();
     user.name = user.name || user.fullName || user.username || 'User';
     user.fullName = user.fullName || user.name;
@@ -148,19 +222,50 @@ export class AuthService {
 
     return {
       user: sanitizeUser(user),
-      accessToken,
-      refreshToken,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      portal: tokens.portal,
+      sessionId: tokens.sessionId,
     };
   }
 
-  async logout(userId) {
-    if (userId) {
-      await User.findByIdAndUpdate(userId, { refreshToken: null });
+  async logout({ userId = null, sessionId = null, refreshToken = null, portal = null } = {}) {
+    const expectedPortal = normalizePortal(portal);
+    let targetSessionId = sessionId;
+    let targetUserId = userId;
+
+    if (refreshToken) {
+      try {
+        const decoded = verifyRefreshToken(refreshToken);
+        const tokenPortal = decoded.portal || roleToPortal(decoded.role);
+        if (!expectedPortal || tokenPortal === expectedPortal) {
+          targetSessionId = targetSessionId || decoded.sid || null;
+          targetUserId = targetUserId || decoded.id || null;
+        }
+      } catch {
+        // Ignore expired/invalid cookie during logout so cookie clearing succeeds cleanly
+      }
     }
-    return { message: 'Logged out successfully' };
+
+    if (targetSessionId && isSessionModelQueryable('findOneAndUpdate')) {
+      const filter = { sessionId: targetSessionId };
+      if (expectedPortal) filter.portal = expectedPortal;
+      await AuthSession.findOneAndUpdate(filter, {
+        $set: {
+          isRevoked: true,
+          revokedAt: new Date(),
+          revokedReason: 'logout',
+        },
+      }).catch(() => {});
+    } else if (targetUserId && !targetSessionId) {
+      // Legacy fallback only when no sessionId exists
+      await User.findByIdAndUpdate(targetUserId, { refreshToken: null }).catch(() => {});
+    }
+
+    return { message: 'Logged out successfully', portal: expectedPortal };
   }
 
-  async refreshToken(oldRefreshToken) {
+  async refreshToken(oldRefreshToken, expectedPortal = null, meta = {}) {
     if (!oldRefreshToken) {
       throw ApiError.unauthorized('Refresh token is required');
     }
@@ -172,27 +277,105 @@ export class AuthService {
       throw ApiError.unauthorized('Invalid or expired refresh token');
     }
 
-    const user = await User.findById(decoded.id).select('+refreshToken');
+    const cleanExpectedPortal = normalizePortal(expectedPortal);
+    const tokenPortal = decoded.portal ? normalizePortal(decoded.portal) : null;
+
+    if (cleanExpectedPortal && tokenPortal && tokenPortal !== cleanExpectedPortal) {
+      throw ApiError.unauthorized('Refresh token does not belong to this portal session');
+    }
+
+    const user = await User.findById(decoded.id)
+      .select('+refreshToken')
+      .populate('vendorId');
+
     if (!user || !user.isActive) {
       throw ApiError.unauthorized('User not found or deactivated');
     }
 
-    if (user.refreshToken !== oldRefreshToken) {
-      // Refresh token rotation violation -> revoke
+    const actualPortal = roleToPortal(user.role);
+    if (cleanExpectedPortal && actualPortal !== cleanExpectedPortal) {
+      throw ApiError.forbidden('Account role does not match requested portal session');
+    }
+    if (tokenPortal && actualPortal !== tokenPortal) {
+      throw ApiError.unauthorized('Session role mismatch. Please log in again.');
+    }
+
+    // Tracked session rotation & reuse detection
+    if (decoded.sid && isSessionModelQueryable('findOne')) {
+      let query = AuthSession.findOne({ sessionId: decoded.sid });
+      if (typeof query?.select === 'function') {
+        query = query.select('+refreshTokenHash');
+      }
+      const session = await query;
+
+      if (!session || session.isRevoked || (session.expiresAt && session.expiresAt <= new Date())) {
+        throw ApiError.unauthorized('Session has expired or been revoked. Please log in again.');
+      }
+
+      if (String(session.userId) !== String(user._id)) {
+        throw ApiError.unauthorized('Invalid session ownership');
+      }
+
+      const incomingHash = hashToken(oldRefreshToken);
+      if (session.refreshTokenHash !== incomingHash) {
+        // Refresh token reuse detected on this session -> revoke this compromised session only
+        session.isRevoked = true;
+        session.revokedAt = new Date();
+        session.revokedReason = 'refresh_token_reuse';
+        await session.save();
+        throw ApiError.unauthorized('Refresh token reuse detected. Please log in again.');
+      }
+
+      const nextJti = crypto.randomBytes(8).toString('hex');
+      const newAccessToken = generateAccessToken({
+        id: user._id,
+        role: user.role,
+        sid: session.sessionId,
+        portal: actualPortal,
+      });
+      const newRefreshToken = generateRefreshToken({
+        id: user._id,
+        role: user.role,
+        sid: session.sessionId,
+        portal: actualPortal,
+        jti: nextJti,
+      });
+
+      session.refreshTokenHash = hashToken(newRefreshToken);
+      session.role = user.role;
+      session.lastUsedAt = new Date();
+      session.expiresAt = buildSessionExpiry();
+      if (meta.userAgent) session.userAgent = String(meta.userAgent).slice(0, 300);
+      if (meta.ipAddress) session.ipAddress = String(meta.ipAddress).slice(0, 64);
+      await session.save();
+
+      return {
+        user: sanitizeUser(user),
+        accessToken: newAccessToken,
+        refreshToken: newRefreshToken,
+        portal: actualPortal,
+        sessionId: session.sessionId,
+      };
+    }
+
+    // Legacy fallback for tokens minted without sid
+    const legacyHash = hashToken(oldRefreshToken);
+    if (user.refreshToken !== oldRefreshToken && user.refreshToken !== legacyHash) {
       user.refreshToken = null;
       await user.save();
       throw ApiError.unauthorized('Refresh token reuse detected. Please log in again.');
     }
 
-    const newAccessToken = generateAccessToken({ id: user._id, role: user.role });
-    const newRefreshToken = generateRefreshToken({ id: user._id, role: user.role });
-
-    user.refreshToken = newRefreshToken;
+    const rotated = await this.issuePortalSessionTokens(user, meta);
+    user.refreshToken = hashToken(rotated.refreshToken);
     await user.save();
 
     return {
-      accessToken: newAccessToken,
-      refreshToken: newRefreshToken,
+      user: sanitizeUser(user),
+      accessToken: rotated.accessToken,
+      refreshToken: rotated.refreshToken,
+      portal: actualPortal,
+      sessionId: rotated.sessionId,
     };
   }
 
@@ -202,6 +385,17 @@ export class AuthService {
       throw ApiError.notFound('User not found');
     }
     return sanitizeUser(user);
+  }
+
+  async getActiveSessions(userId, portal = null) {
+    if (!isSessionModelQueryable('find')) return [];
+    const filter = {
+      userId,
+      isRevoked: false,
+      expiresAt: { $gt: new Date() },
+      ...(portal ? { portal: normalizePortal(portal) } : {}),
+    };
+    return AuthSession.find(filter).sort({ lastUsedAt: -1 }).lean();
   }
 
   async sendVerificationOTP(email) {
@@ -269,13 +463,15 @@ export class AuthService {
     user.password = await hashPassword(newPassword);
     user.passwordResetToken = undefined;
     user.passwordResetExpires = undefined;
-    user.refreshToken = null; // Revoke active sessions
+    user.refreshToken = null;
     await user.save();
+
+    await this.revokeAllUserSessions(user._id, 'password_reset');
 
     return { message: 'Password reset successful. Please log in with your new password.' };
   }
 
-  async changePassword(userId, { currentPassword, newPassword }) {
+  async changePassword(userId, { currentPassword, newPassword }, currentSessionId = null) {
     const user = await User.findById(userId).select('+password');
     if (!user) {
       throw ApiError.notFound('User not found');
@@ -289,10 +485,12 @@ export class AuthService {
     user.password = await hashPassword(newPassword);
     await user.save();
 
+    await this.revokeAllUserSessions(user._id, 'password_change', currentSessionId);
+
     return { message: 'Password changed successfully.' };
   }
 
-  async googleLogin({ token, idToken, credential }) {
+  async googleLogin({ token, idToken, credential, portal, role }, meta = {}) {
     const googleToken = token || idToken || credential;
     if (!googleToken) {
       throw ApiError.badRequest('Google ID token is required');
@@ -301,7 +499,7 @@ export class AuthService {
     const payload = await verifyGoogleIdToken(googleToken);
     let user = await User.findOne({
       $or: [{ googleId: payload.sub }, { email: payload.email.toLowerCase() }],
-    });
+    }).populate('vendorId');
 
     if (!user) {
       user = await User.create({
@@ -321,10 +519,13 @@ export class AuthService {
       await user.save();
     }
 
-    const accessToken = generateAccessToken({ id: user._id, role: user.role });
-    const refreshToken = generateRefreshToken({ id: user._id, role: user.role });
+    if (!user.isActive) {
+      throw ApiError.forbidden('Your account has been deactivated. Please contact support.');
+    }
 
-    user.refreshToken = refreshToken;
+    verifyPortalAuthorization(user.role, portal || role);
+
+    const tokens = await this.issuePortalSessionTokens(user, meta);
     user.lastLogin = new Date();
     user.name = user.name || user.fullName || user.username || 'User';
     user.fullName = user.fullName || user.name;
@@ -332,8 +533,10 @@ export class AuthService {
 
     return {
       user: sanitizeUser(user),
-      accessToken,
-      refreshToken,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      portal: tokens.portal,
+      sessionId: tokens.sessionId,
     };
   }
 

@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import * as supportController from '../../controllers/customer/support.controller.js';
 import { authenticate } from '../../middlewares/auth.middleware.js';
+import { requireCustomer } from '../../middlewares/role.middleware.js';
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, requireCustomer);
 
 // Primary `/support/tickets*` routes
 router.post('/tickets', supportController.createTicket);

@@ -1,6 +1,10 @@
 import { configureStore } from "@reduxjs/toolkit";
 
-import authReducer from "./slices/authSlice";
+import authReducer, {
+  syncPortalSession,
+  clearPortalAuth,
+} from "./slices/authSlice";
+import { registerAuthSyncHandlers } from "../services/api";
 import userReducer from "./slices/userSlice";
 import cartReducer from "./slices/cartSlice";
 import productReducer from "./slices/productSlice";
@@ -51,6 +55,15 @@ const store = configureStore({
     }),
 
   devTools: import.meta.env.MODE !== "production",
+});
+
+registerAuthSyncHandlers({
+  onPortalRefreshed: ({ portal, accessToken, user }) => {
+    store.dispatch(syncPortalSession({ portal, accessToken, user }));
+  },
+  onPortalCleared: ({ portal }) => {
+    store.dispatch(clearPortalAuth(portal));
+  },
 });
 
 export default store;

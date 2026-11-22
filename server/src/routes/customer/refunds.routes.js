@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import { Refund } from '../../models/Refund.model.js';
 import { authenticate } from '../../middlewares/auth.middleware.js';
+import { requireCustomer } from '../../middlewares/role.middleware.js';
 import { ApiResponse } from '../../utils/apiResponse.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, requireCustomer);
 
 router.get('/', asyncHandler(async (req, res) => {
   const refunds = await Refund.find({ userId: req.user._id }).sort({ createdAt: -1 });

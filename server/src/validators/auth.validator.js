@@ -11,6 +11,7 @@ export const registerSchema = z
     conformPassword: z.string().optional(),
     phone: z.string().optional(),
     role: z.string().optional(),
+    portal: z.string().optional(),
   })
   .refine((data) => data.fullName || data.name, {
     message: 'Full name is required',
@@ -34,6 +35,7 @@ export const loginSchema = z.object({
   email: z.string().email('Please enter a valid email address'),
   password: z.string().min(1, 'Password is required'),
   role: z.string().optional(),
+  portal: z.string().optional(),
 });
 
 export const forgotPasswordSchema = z.object({

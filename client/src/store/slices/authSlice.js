@@ -2,22 +2,140 @@ import { createAsyncThunk, createSlice } from "@reduxjs/toolkit";
 
 import authService from "../../services/auth.service";
 import userService from "../../services/user.service";
+import {
+  refreshPortalSessionRequest,
+  setPortalAccessToken,
+  clearPortalAccessState,
+} from "../../services/api";
+import {
+  AUTH_PORTALS,
+  broadcastPortalAuthEvent,
+  clearPortalSession,
+  getCurrentBrowserPortal,
+  normalizePortal,
+  readPortalSession,
+  roleToPortal,
+  writePortalSession,
+} from "../../utils/authSession";
 
-// =========================
-// Initial State
-// =========================
+const createEmptyPortalState = (portal) => {
+  const cached = readPortalSession(portal);
+  if (cached?.accessToken && cached?.user) {
+    setPortalAccessToken(portal, cached.accessToken, cached.user);
+    return {
+      user: cached.user,
+      accessToken: cached.accessToken,
+      isAuthenticated: true,
+      loading: false,
+      initializing: false,
+      hydrated: false,
+      updatingProfile: false,
+      error: null,
+    };
+  }
+
+  return {
+    user: null,
+    accessToken: null,
+    isAuthenticated: false,
+    loading: false,
+    initializing: false,
+    hydrated: false,
+    updatingProfile: false,
+    error: null,
+  };
+};
 
 const initialState = {
-  user: JSON.parse(localStorage.getItem("user")) || null,
-  accessToken: localStorage.getItem("accessToken") || null,
-
-  isAuthenticated: !!localStorage.getItem("accessToken"),
-
-  loading: false,
-  updatingProfile: false,
-
-  error: null,
+  sessions: {
+    [AUTH_PORTALS.CUSTOMER]: createEmptyPortalState(AUTH_PORTALS.CUSTOMER),
+    [AUTH_PORTALS.VENDOR]: createEmptyPortalState(AUTH_PORTALS.VENDOR),
+    [AUTH_PORTALS.ADMIN]: createEmptyPortalState(AUTH_PORTALS.ADMIN),
+  },
 };
+
+const getErrorMessage = (error, fallback) =>
+  error?.response?.data?.message ||
+  error?.response?.data?.error ||
+  error?.message ||
+  fallback;
+
+const extractArgPortal = (arg) =>
+  arg && typeof arg === "object" ? arg.portal : arg;
+
+const resolveThunkPortal = (argPortal, fallbackPortal = null) =>
+  normalizePortal(extractArgPortal(argPortal)) ||
+  fallbackPortal ||
+  getCurrentBrowserPortal();
+
+// =========================
+// Restore / Verify Portal Session (Cookie or Tab Cache)
+// =========================
+
+export const restorePortalSession = createAsyncThunk(
+  "auth/restorePortalSession",
+  async (portalArg, { getState, rejectWithValue }) => {
+    const portal = resolveThunkPortal(portalArg);
+    const currentSession = getState()?.auth?.sessions?.[portal];
+
+    try {
+      // Case 1: Tab sessionStorage already has token & user -> verify against backend DB/session
+      if (currentSession?.accessToken && currentSession?.user) {
+        const meRes = await authService.getCurrentUser(portal);
+        const user = meRes?.data ?? meRes;
+        if (!user) {
+          throw new Error("Session user not found");
+        }
+        const verifiedPortal = roleToPortal(user.role);
+        if (verifiedPortal !== portal) {
+          throw new Error("Portal role mismatch");
+        }
+        const latestToken =
+          readPortalSession(portal)?.accessToken || currentSession.accessToken;
+        writePortalSession(portal, { accessToken: latestToken, user });
+        setPortalAccessToken(portal, latestToken, user);
+        return { portal, user, accessToken: latestToken };
+      }
+
+      // Case 2: Fresh tab or reopened browser -> restore silently from portal's HttpOnly cookie
+      const refreshed = await refreshPortalSessionRequest(portal);
+      let user = refreshed?.user;
+      if (!user && refreshed?.accessToken) {
+        const meRes = await authService.getCurrentUser(portal);
+        user = meRes?.data ?? meRes;
+      }
+
+      if (!refreshed?.accessToken || !user) {
+        throw new Error("No active session");
+      }
+
+      if (roleToPortal(user.role) !== portal) {
+        clearPortalAccessState(portal);
+        throw new Error("Portal role mismatch");
+      }
+
+      writePortalSession(portal, { accessToken: refreshed.accessToken, user });
+      setPortalAccessToken(portal, refreshed.accessToken, user);
+      return { portal, user, accessToken: refreshed.accessToken };
+    } catch (error) {
+      clearPortalAccessState(portal);
+      return rejectWithValue({
+        portal,
+        message: getErrorMessage(error, "No active session"),
+      });
+    }
+  },
+  {
+    condition: (portalArg, { getState }) => {
+      const portal = resolveThunkPortal(portalArg);
+      const force = Boolean(portalArg && typeof portalArg === "object" && portalArg.force);
+      const session = getState()?.auth?.sessions?.[portal];
+      if (!session) return false;
+      if (session.initializing) return false;
+      return force || !session.hydrated;
+    },
+  },
+);
 
 // =========================
 // Login
@@ -26,27 +144,41 @@ const initialState = {
 export const login = createAsyncThunk(
   "auth/login",
   async (credentials, { rejectWithValue }) => {
+    const targetPortal = resolveThunkPortal(
+      credentials?.portal || credentials?.role,
+    );
+
     try {
-      const response = await authService.login(credentials);
+      const response = await authService.login(credentials, targetPortal);
+      const data = response?.data ?? response;
+      const user = data?.user;
+      const accessToken = data?.accessToken;
 
-      const data = response?.data;
-
-      if (data?.accessToken) {
-        localStorage.setItem("accessToken", data.accessToken);
+      if (!user || !accessToken) {
+        throw new Error("Authentication response missing credentials");
       }
 
-      if (data?.user) {
-        localStorage.setItem("user", JSON.stringify(data.user));
+      const actualPortal = roleToPortal(user.role);
+      if (actualPortal !== targetPortal) {
+        // Immediately revoke mismatched cookie/session on backend just in case
+        await authService.logout(actualPortal).catch(() => {});
+        return rejectWithValue({
+          portal: targetPortal,
+          message:
+            "Your account does not have permission to log in through this portal.",
+        });
       }
 
-      return response;
+      setPortalAccessToken(targetPortal, accessToken, user);
+      writePortalSession(targetPortal, { accessToken, user });
+      broadcastPortalAuthEvent("PORTAL_LOGIN", targetPortal);
+
+      return { ...response, _portal: targetPortal };
     } catch (error) {
-      return rejectWithValue(
-        error.response?.data?.message ||
-          error.response?.data?.error ||
-          error.message ||
-          "Login failed",
-      );
+      return rejectWithValue({
+        portal: targetPortal,
+        message: getErrorMessage(error, "Login failed"),
+      });
     }
   },
 );
@@ -58,66 +190,63 @@ export const login = createAsyncThunk(
 export const register = createAsyncThunk(
   "auth/register",
   async (userData, { rejectWithValue }) => {
-    try {
-      const response = await authService.register(userData);
+    const targetPortal = resolveThunkPortal(userData?.portal || userData?.role);
 
-      return response;
+    try {
+      const response = await authService.register(userData, targetPortal);
+      const data = response?.data ?? response;
+      const user = data?.user;
+      const accessToken = data?.accessToken;
+
+      if (user && accessToken) {
+        const actualPortal = roleToPortal(user.role);
+        setPortalAccessToken(actualPortal, accessToken, user);
+        writePortalSession(actualPortal, { accessToken, user });
+      }
+
+      return { ...response, _portal: targetPortal };
     } catch (error) {
-      return rejectWithValue(
-        error.response?.data?.message ||
-          error.response?.data?.error ||
-          error.message ||
-          "Registration failed",
-      );
+      return rejectWithValue({
+        portal: targetPortal,
+        message: getErrorMessage(error, "Registration failed"),
+      });
     }
   },
 );
 
 // =========================
-// Forgot Password
+// Forgot / Reset Password
 // =========================
 
 export const forgotPassword = createAsyncThunk(
   "auth/forgotPassword",
   async (email, { rejectWithValue }) => {
+    const portal = getCurrentBrowserPortal();
     try {
-      const response = await authService.forgotPassword({
-        email,
-      });
-
-      return response;
+      return await authService.forgotPassword({ email });
     } catch (error) {
-      return rejectWithValue(
-        error.response?.data?.message ||
-          error.response?.data?.error ||
-          error.message ||
-          "Unable to generate password reset link",
-      );
+      return rejectWithValue({
+        portal,
+        message: getErrorMessage(error, "Unable to generate password reset link"),
+      });
     }
   },
 );
 
-// =========================
-// Reset Password
-// =========================
-
 export const resetPassword = createAsyncThunk(
   "auth/resetPassword",
   async ({ token, password, confirmPassword }, { rejectWithValue }) => {
+    const portal = getCurrentBrowserPortal();
     try {
-      const response = await authService.resetPassword(token, {
+      return await authService.resetPassword(token, {
         password,
         confirmPassword,
       });
-
-      return response;
     } catch (error) {
-      return rejectWithValue(
-        error.response?.data?.message ||
-          error.response?.data?.error ||
-          error.message ||
-          "Password reset failed",
-      );
+      return rejectWithValue({
+        portal,
+        message: getErrorMessage(error, "Password reset failed"),
+      });
     }
   },
 );
@@ -128,24 +257,31 @@ export const resetPassword = createAsyncThunk(
 
 export const getCurrentUser = createAsyncThunk(
   "auth/getCurrentUser",
-  async (_, { rejectWithValue }) => {
+  async (portalArg, { rejectWithValue }) => {
+    const portal = resolveThunkPortal(portalArg);
     try {
-      const response = await authService.getCurrentUser();
-
-      return response;
+      const response = await authService.getCurrentUser(portal);
+      const user = response?.data ?? response;
+      if (user) {
+        const currentToken = readPortalSession(portal)?.accessToken;
+        if (currentToken) {
+          writePortalSession(portal, { accessToken: currentToken, user });
+          setPortalAccessToken(portal, currentToken, user);
+        }
+      }
+      return { ...response, _portal: portal };
     } catch (error) {
-      return rejectWithValue(
-        error.response?.data?.message ||
-          error.response?.data?.error ||
-          error.message ||
-          "Unable to get current user",
-      );
+      clearPortalAccessState(portal);
+      return rejectWithValue({
+        portal,
+        message: getErrorMessage(error, "Unable to get current user"),
+      });
     }
   },
 );
 
 // =========================
-// Update Profile
+// Update Customer Profile
 // =========================
 
 export const updateProfile = createAsyncThunk(
@@ -153,320 +289,401 @@ export const updateProfile = createAsyncThunk(
   async (userData, { rejectWithValue }) => {
     try {
       const response = await userService.updateProfile(userData);
-
       return response;
     } catch (error) {
-      return rejectWithValue(
-        error.response?.data?.message ||
-          error.response?.data?.error ||
-          error.message ||
-          "Profile update failed",
-      );
+      return rejectWithValue({
+        portal: AUTH_PORTALS.CUSTOMER,
+        message: getErrorMessage(error, "Profile update failed"),
+      });
     }
   },
 );
 
 // =========================
-// Logout
+// Independent Portal Logout
 // =========================
 
 export const logout = createAsyncThunk(
   "auth/logout",
-  async (_, { rejectWithValue }) => {
+  async (portalArg, { rejectWithValue }) => {
+    const portal = resolveThunkPortal(portalArg);
     try {
-      const response = await authService.logout();
-
-      return response;
+      const response = await authService.logout(portal);
+      return { ...response, _portal: portal };
     } catch (error) {
-      return rejectWithValue(
-        error.response?.data?.message ||
-          error.response?.data?.error ||
-          error.message ||
-          "Logout failed",
-      );
+      return rejectWithValue({
+        portal,
+        message: getErrorMessage(error, "Logout failed"),
+      });
+    } finally {
+      clearPortalAccessState(portal);
+      broadcastPortalAuthEvent("PORTAL_LOGOUT", portal);
     }
   },
 );
 
-// =========================
-// Auth Slice
-// =========================
+const clearSessionSliceState = (session) => {
+  session.loading = false;
+  session.initializing = false;
+  session.hydrated = true;
+  session.updatingProfile = false;
+  session.user = null;
+  session.accessToken = null;
+  session.isAuthenticated = false;
+};
 
 const authSlice = createSlice({
   name: "auth",
-
   initialState,
-
   reducers: {
-    clearError: (state) => {
-      state.error = null;
+    clearError: (state, action) => {
+      const portal = resolveThunkPortal(action.payload);
+      if (state.sessions[portal]) {
+        state.sessions[portal].error = null;
+      }
+    },
+
+    syncPortalSession: (state, action) => {
+      const { portal: rawPortal, user, accessToken } = action.payload || {};
+      const portal = resolveThunkPortal(rawPortal || roleToPortal(user?.role));
+      const target = state.sessions[portal];
+      if (!target) return;
+
+      if (user) {
+        target.user = user;
+      }
+      if (accessToken) {
+        target.accessToken = accessToken;
+        target.isAuthenticated = true;
+      }
+      target.hydrated = true;
+      target.initializing = false;
+      target.error = null;
+
+      if (target.accessToken && target.user) {
+        setPortalAccessToken(portal, target.accessToken, target.user);
+        writePortalSession(portal, {
+          accessToken: target.accessToken,
+          user: target.user,
+        });
+      }
+    },
+
+    clearPortalAuth: (state, action) => {
+      const portal = resolveThunkPortal(action.payload);
+      const target = state.sessions[portal];
+      if (!target) return;
+      clearSessionSliceState(target);
+      target.error = null;
+      clearPortalAccessState(portal);
     },
 
     setCredentials: (state, action) => {
-      const { user, accessToken, refreshToken } = action.payload;
+      const { portal: rawPortal, user, accessToken } = action.payload || {};
+      const portal = resolveThunkPortal(rawPortal || roleToPortal(user?.role));
+      const target = state.sessions[portal];
+      if (!target) return;
 
-      state.user = user;
-      state.accessToken = accessToken;
-      state.isAuthenticated = !!accessToken;
+      target.user = user || null;
+      target.accessToken = accessToken || null;
+      target.isAuthenticated = Boolean(accessToken && user);
+      target.hydrated = true;
 
-      if (user) {
-        localStorage.setItem("user", JSON.stringify(user));
-      }
-
-      if (accessToken) {
-        localStorage.setItem("accessToken", accessToken);
-      }
-
-      if (refreshToken) {
-        localStorage.setItem("refreshToken", refreshToken);
+      if (accessToken && user) {
+        setPortalAccessToken(portal, accessToken, user);
+        writePortalSession(portal, { accessToken, user });
       }
     },
 
     updateUser: (state, action) => {
-      state.user = {
-        ...state.user,
-        ...action.payload,
+      const payload = action.payload || {};
+      const explicitPortal = normalizePortal(payload._portal || payload.portal);
+      const portal = explicitPortal || getCurrentBrowserPortal();
+      const target = state.sessions[portal];
+      if (!target || !target.user) return;
+
+      const nextUserData = { ...payload };
+      delete nextUserData._portal;
+      delete nextUserData.portal;
+
+      target.user = {
+        ...target.user,
+        ...nextUserData,
       };
 
-      localStorage.setItem("user", JSON.stringify(state.user));
+      const token = target.accessToken || readPortalSession(portal)?.accessToken;
+      if (token) {
+        writePortalSession(portal, { accessToken: token, user: target.user });
+      }
     },
   },
 
   extraReducers: (builder) => {
     builder
+      // Restore / Verify Portal Session
+      .addCase(restorePortalSession.pending, (state, action) => {
+        const portal = resolveThunkPortal(action.meta.arg);
+        const target = state.sessions[portal];
+        if (!target) return;
+        if (!target.isAuthenticated) {
+          target.initializing = true;
+        }
+        target.error = null;
+      })
+      .addCase(restorePortalSession.fulfilled, (state, action) => {
+        const { portal, user, accessToken } = action.payload;
+        const target = state.sessions[portal];
+        if (!target) return;
+        target.initializing = false;
+        target.hydrated = true;
+        target.user = user;
+        target.accessToken = accessToken;
+        target.isAuthenticated = Boolean(user && accessToken);
+        target.error = null;
+      })
+      .addCase(restorePortalSession.rejected, (state, action) => {
+        const portal = resolveThunkPortal(
+          action.payload?.portal || action.meta.arg,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
+        clearSessionSliceState(target);
+        target.error = null;
+      })
 
-      // =========================
       // Login
-      // =========================
-
-      .addCase(login.pending, (state) => {
-        state.loading = true;
-        state.error = null;
+      .addCase(login.pending, (state, action) => {
+        const portal = resolveThunkPortal(
+          action.meta.arg?.portal || action.meta.arg?.role,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
+        target.loading = true;
+        target.error = null;
       })
-
       .addCase(login.fulfilled, (state, action) => {
-        state.loading = false;
-        state.error = null;
+        const portal = resolveThunkPortal(
+          action.payload?._portal ||
+            action.meta.arg?.portal ||
+            action.meta.arg?.role,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
 
-        const responseData = action.payload?.data;
-
-        const user = responseData?.user;
-        const accessToken = responseData?.accessToken;
-        const refreshToken = responseData?.refreshToken;
-
-        if (user) {
-          state.user = user;
-
-          localStorage.setItem("user", JSON.stringify(user));
-        }
-
-        if (accessToken) {
-          state.accessToken = accessToken;
-          state.isAuthenticated = true;
-
-          localStorage.setItem("accessToken", accessToken);
-        }
-
-        if (refreshToken) {
-          localStorage.setItem("refreshToken", refreshToken);
-        }
+        const data = action.payload?.data ?? action.payload;
+        target.loading = false;
+        target.initializing = false;
+        target.hydrated = true;
+        target.error = null;
+        target.user = data?.user || null;
+        target.accessToken = data?.accessToken || null;
+        target.isAuthenticated = Boolean(data?.user && data?.accessToken);
       })
-
       .addCase(login.rejected, (state, action) => {
-        state.loading = false;
-        state.error = action.payload || "Login failed";
-        state.isAuthenticated = false;
+        const portal = resolveThunkPortal(
+          action.payload?.portal ||
+            action.meta.arg?.portal ||
+            action.meta.arg?.role,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
+        target.loading = false;
+        target.error =
+          typeof action.payload === "string"
+            ? action.payload
+            : action.payload?.message || "Login failed";
       })
 
-      // =========================
       // Register
-      // =========================
-
-      .addCase(register.pending, (state) => {
-        state.loading = true;
-        state.error = null;
+      .addCase(register.pending, (state, action) => {
+        const portal = resolveThunkPortal(
+          action.meta.arg?.portal || action.meta.arg?.role,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
+        target.loading = true;
+        target.error = null;
       })
-
       .addCase(register.fulfilled, (state, action) => {
-        state.loading = false;
-        state.error = null;
+        const portal = resolveThunkPortal(
+          action.payload?._portal ||
+            action.meta.arg?.portal ||
+            action.meta.arg?.role,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
 
-        const responseData = action.payload?.data;
-
-        const user = responseData?.user;
-        const accessToken = responseData?.accessToken;
-        const refreshToken = responseData?.refreshToken;
-
-        if (user) {
-          state.user = user;
-
-          localStorage.setItem("user", JSON.stringify(user));
-        }
-
-        if (accessToken) {
-          state.accessToken = accessToken;
-          state.isAuthenticated = true;
-
-          localStorage.setItem("accessToken", accessToken);
-        }
-
-        if (refreshToken) {
-          localStorage.setItem("refreshToken", refreshToken);
+        const data = action.payload?.data ?? action.payload;
+        target.loading = false;
+        target.hydrated = true;
+        target.error = null;
+        if (data?.user && data?.accessToken) {
+          target.user = data.user;
+          target.accessToken = data.accessToken;
+          target.isAuthenticated = true;
         }
       })
-
       .addCase(register.rejected, (state, action) => {
-        state.loading = false;
-        state.error = action.payload || "Registration failed";
+        const portal = resolveThunkPortal(
+          action.payload?.portal ||
+            action.meta.arg?.portal ||
+            action.meta.arg?.role,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
+        target.loading = false;
+        target.error = action.payload?.message || "Registration failed";
       })
 
-      // =========================
-      // Forgot Password
-      // =========================
-
+      // Forgot / Reset password
       .addCase(forgotPassword.pending, (state) => {
-        state.loading = true;
-        state.error = null;
+        const target = state.sessions[getCurrentBrowserPortal()];
+        if (target) {
+          target.loading = true;
+          target.error = null;
+        }
       })
-
       .addCase(forgotPassword.fulfilled, (state) => {
-        state.loading = false;
-        state.error = null;
+        const target = state.sessions[getCurrentBrowserPortal()];
+        if (target) {
+          target.loading = false;
+          target.error = null;
+        }
       })
-
       .addCase(forgotPassword.rejected, (state, action) => {
-        state.loading = false;
-        state.error =
-          action.payload || "Unable to generate password reset link";
+        const portal = resolveThunkPortal(action.payload?.portal);
+        const target = state.sessions[portal];
+        if (target) {
+          target.loading = false;
+          target.error = action.payload?.message || "Request failed";
+        }
       })
-
-      // =========================
-      // Reset Password
-      // =========================
 
       .addCase(resetPassword.pending, (state) => {
-        state.loading = true;
-        state.error = null;
+        const target = state.sessions[getCurrentBrowserPortal()];
+        if (target) {
+          target.loading = true;
+          target.error = null;
+        }
       })
-
       .addCase(resetPassword.fulfilled, (state) => {
-        state.loading = false;
-        state.error = null;
+        const target = state.sessions[getCurrentBrowserPortal()];
+        if (target) {
+          target.loading = false;
+          target.error = null;
+        }
       })
-
       .addCase(resetPassword.rejected, (state, action) => {
-        state.loading = false;
-        state.error = action.payload || "Password reset failed";
+        const portal = resolveThunkPortal(action.payload?.portal);
+        const target = state.sessions[portal];
+        if (target) {
+          target.loading = false;
+          target.error = action.payload?.message || "Password reset failed";
+        }
       })
 
-      // =========================
       // Get Current User
-      // =========================
-
-      .addCase(getCurrentUser.pending, (state) => {
-        state.loading = true;
-        state.error = null;
+      .addCase(getCurrentUser.pending, (state, action) => {
+        const portal = resolveThunkPortal(action.meta.arg);
+        const target = state.sessions[portal];
+        if (!target) return;
+        target.loading = true;
+        target.error = null;
       })
-
       .addCase(getCurrentUser.fulfilled, (state, action) => {
-        state.loading = false;
-        state.error = null;
+        const portal = resolveThunkPortal(
+          action.payload?._portal || action.meta.arg,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
 
         const currentUser = action.payload?.data;
-
+        target.loading = false;
+        target.hydrated = true;
+        target.error = null;
         if (currentUser) {
-          state.user = currentUser;
-
-          localStorage.setItem("user", JSON.stringify(currentUser));
+          target.user = currentUser;
         }
-
-        state.isAuthenticated = true;
+        target.isAuthenticated = Boolean(target.accessToken && target.user);
       })
-
       .addCase(getCurrentUser.rejected, (state, action) => {
-        state.loading = false;
-        state.error = action.payload || "Unable to get current user";
-
-        state.user = null;
-        state.accessToken = null;
-        state.isAuthenticated = false;
-
-        localStorage.removeItem("user");
-        localStorage.removeItem("accessToken");
+        const portal = resolveThunkPortal(
+          action.payload?.portal || action.meta.arg,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
+        clearSessionSliceState(target);
+        target.error = action.payload?.message || "Unable to get current user";
+        clearPortalSession(portal);
       })
 
-      // =========================
-      // Update Profile
-      // =========================
-
+      // Update Customer Profile
       .addCase(updateProfile.pending, (state) => {
-        state.updatingProfile = true;
-        state.error = null;
+        state.sessions.customer.updatingProfile = true;
+        state.sessions.customer.error = null;
       })
-
       .addCase(updateProfile.fulfilled, (state, action) => {
-        state.updatingProfile = false;
-        state.error = null;
-
+        const target = state.sessions.customer;
+        target.updatingProfile = false;
+        target.error = null;
         const updatedUser = action.payload?.data;
-
         if (updatedUser) {
-          state.user = {
-            ...state.user,
-            ...updatedUser,
-          };
-
-          localStorage.setItem("user", JSON.stringify(state.user));
+          target.user = { ...target.user, ...updatedUser };
+          const token = target.accessToken || readPortalSession("customer")?.accessToken;
+          if (token) {
+            writePortalSession("customer", {
+              accessToken: token,
+              user: target.user,
+            });
+          }
         }
       })
-
       .addCase(updateProfile.rejected, (state, action) => {
-        state.updatingProfile = false;
-        state.error = action.payload || "Profile update failed";
+        state.sessions.customer.updatingProfile = false;
+        state.sessions.customer.error =
+          action.payload?.message || "Profile update failed";
       })
 
-      // =========================
-      // Logout
-      // =========================
-
-      .addCase(logout.pending, (state) => {
-        state.loading = true;
-        state.error = null;
+      // Logout (strictly scoped to single portal!)
+      .addCase(logout.pending, (state, action) => {
+        const portal = resolveThunkPortal(action.meta.arg);
+        const target = state.sessions[portal];
+        if (!target) return;
+        target.loading = true;
+        target.error = null;
       })
-
-      .addCase(logout.fulfilled, (state) => {
-        state.loading = false;
-        state.error = null;
-
-        state.user = null;
-        state.accessToken = null;
-        state.isAuthenticated = false;
-        state.updatingProfile = false;
-
-        localStorage.removeItem("user");
-        localStorage.removeItem("accessToken");
-        localStorage.removeItem("refreshToken");
+      .addCase(logout.fulfilled, (state, action) => {
+        const portal = resolveThunkPortal(
+          action.payload?._portal || action.meta.arg,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
+        clearSessionSliceState(target);
+        target.error = null;
       })
-
       .addCase(logout.rejected, (state, action) => {
-        // Backend request fail hone par bhi
-        // frontend par logout complete karenge.
-        state.loading = false;
-
-        state.user = null;
-        state.accessToken = null;
-        state.isAuthenticated = false;
-        state.updatingProfile = false;
-
-        localStorage.removeItem("user");
-        localStorage.removeItem("accessToken");
-        localStorage.removeItem("refreshToken");
-
-        state.error = action.payload || "Logout failed";
+        const portal = resolveThunkPortal(
+          action.payload?.portal || action.meta.arg,
+        );
+        const target = state.sessions[portal];
+        if (!target) return;
+        clearSessionSliceState(target);
+        target.error = action.payload?.message || "Logout failed";
       });
   },
 });
 
-export const { clearError, setCredentials, updateUser } = authSlice.actions;
+export const selectPortalSession = (state, portal = AUTH_PORTALS.CUSTOMER) => {
+  const target = normalizePortal(portal) || AUTH_PORTALS.CUSTOMER;
+  return state?.auth?.sessions?.[target] || state?.auth?.sessions?.customer;
+};
+
+export const {
+  clearError,
+  syncPortalSession,
+  clearPortalAuth,
+  setCredentials,
+  updateUser,
+} = authSlice.actions;
 
 export default authSlice.reducer;

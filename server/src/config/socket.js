@@ -1,5 +1,8 @@
+import mongoose from 'mongoose';
 import { Server } from 'socket.io';
 import { verifyAccessToken } from '../utils/token.utils.js';
+import { AuthSession } from '../models/AuthSession.model.js';
+import { User } from '../models/User.model.js';
 import logger from './logger.js';
 import corsOptions from './cors.js';
 
@@ -12,14 +15,34 @@ export const initSocket = (httpServer) => {
   });
 
   // Socket authentication middleware
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     try {
-      const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.split(' ')[1];
+      const token =
+        socket.handshake.auth?.token ||
+        socket.handshake.headers?.authorization?.split(' ')[1];
       if (!token) {
         return next(new Error('Authentication token missing'));
       }
 
       const decoded = verifyAccessToken(token);
+      if (mongoose.connection?.readyState === 1) {
+        const userId = decoded.id || decoded._id;
+        const user = await User.findById(userId).select('role isActive');
+        if (!user || !user.isActive) {
+          return next(new Error('User inactive or not found'));
+        }
+        if (decoded.sid) {
+          const session = await AuthSession.findOne({ sessionId: decoded.sid });
+          if (
+            !session ||
+            session.isRevoked ||
+            (session.expiresAt && session.expiresAt <= new Date())
+          ) {
+            return next(new Error('Session revoked or expired'));
+          }
+        }
+      }
+
       socket.user = decoded;
       next();
     } catch (err) {

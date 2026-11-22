@@ -36,6 +36,9 @@ export const env = {
   JWT_ACCESS_EXPIRES_IN: process.env.JWT_ACCESS_EXPIRES_IN || '15m',
   JWT_REFRESH_EXPIRES_IN: process.env.JWT_REFRESH_EXPIRES_IN || process.env.JWT_EXPIRES_IN || '7d',
   COOKIE_SECRET: process.env.COOKIE_SECRET || `${jwtSecret}_cookie_secret_32chars_min`,
+  COOKIE_DOMAIN: process.env.COOKIE_DOMAIN || '',
+  COOKIE_SAME_SITE: process.env.COOKIE_SAME_SITE || '',
+  COOKIE_SECURE: process.env.COOKIE_SECURE || '',
 
   // Razorpay
   RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID || '',

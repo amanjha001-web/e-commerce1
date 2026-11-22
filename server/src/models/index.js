@@ -32,3 +32,4 @@ export * from './Conversation.model.js';
 export * from './Message.model.js';
 export * from './RecentlyViewed.model.js';
 export * from './AuditLog.model.js';
+export * from './AuthSession.model.js';

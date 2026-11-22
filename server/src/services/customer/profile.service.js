@@ -4,6 +4,7 @@ import { sanitizeUser } from '../../utils/helpers.js';
 import { uploadToCloudinary, deleteFromCloudinary } from '../../integrations/cloudinary/cloudinary.client.js';
 import { generateOtp, getGravatarUrl } from '../../utils/crypto.utils.js';
 import { sendOtpEmail } from '../../integrations/email/email.client.js';
+import { authService } from '../common/auth.service.js';
 import logger from '../../config/logger.js';
 
 export class CustomerProfileService {
@@ -266,10 +267,12 @@ export class CustomerProfileService {
 
   async deactivateAccount(userId) {
     await User.findByIdAndUpdate(userId, { isActive: false, refreshToken: null });
+    await authService.revokeAllUserSessions(userId, 'account_deactivated');
     return { message: 'Account deactivated successfully' };
   }
 
   async deleteAccount(userId) {
+    await authService.revokeAllUserSessions(userId, 'account_deleted');
     await User.findByIdAndDelete(userId);
     return { message: 'Account deleted permanently' };
   }

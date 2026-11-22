@@ -8,14 +8,29 @@ export const requirePermission = (...requiredPermissions) => {
       return next(ApiError.unauthorized('Authentication required.'));
     }
 
+    const normalizedRole =
+      req.user.role === 'customer' ? ROLES.USER : req.user.role;
+
     // Super Admin has all permissions automatically
-    if (req.user.role === ROLES.SUPER_ADMIN) {
+    if (normalizedRole === ROLES.SUPER_ADMIN) {
       return next();
     }
 
-    const rolePermissions = DEFAULT_ROLE_PERMISSIONS[req.user.role] || [];
+    const basePermissions = DEFAULT_ROLE_PERMISSIONS[normalizedRole] || [];
+    const customRolePermissions = Array.isArray(req.user.roles)
+      ? req.user.roles.flatMap((roleDoc) =>
+          Array.isArray(roleDoc?.permissions) ? roleDoc.permissions : []
+        )
+      : [];
 
-    const hasAll = requiredPermissions.every((perm) => rolePermissions.includes(perm));
+    const effectivePermissions = new Set([
+      ...basePermissions,
+      ...customRolePermissions,
+    ]);
+
+    const hasAll = requiredPermissions.every((perm) =>
+      effectivePermissions.has(perm)
+    );
 
     if (!hasAll) {
       return next(

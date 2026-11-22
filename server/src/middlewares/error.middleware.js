@@ -49,9 +49,18 @@ export const errorHandler = (err, req, res, next) => {
   };
 
   if (error.statusCode >= 500) {
+    const safeBody =
+      req.body && typeof req.body === 'object'
+        ? Object.fromEntries(
+            Object.entries(req.body).map(([k, v]) => [
+              k,
+              /password|token|secret|otp/i.test(k) ? '[REDACTED]' : v,
+            ])
+          )
+        : req.body;
     logger.error(`[${req.method}] ${req.originalUrl} - ${error.message}`, {
       stack: error.stack,
-      body: req.body,
+      body: safeBody,
     });
   } else {
     logger.warn(`[${req.method}] ${req.originalUrl} - ${error.statusCode} ${error.message}`);

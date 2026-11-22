@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { useDispatch, useSelector } from "react-redux";
 import { useNavigate, Link } from "react-router-dom";
 
 import {
@@ -10,7 +9,8 @@ import {
   UserRound,
 } from "lucide-react";
 
-import { logout } from "../../store/slices/authSlice";
+import useAuth from "../../hooks/useAuth";
+import { AUTH_PORTALS } from "../../utils/authSession";
 
 const AdminHeader = ({
   title = "Dashboard",
@@ -24,10 +24,9 @@ const AdminHeader = ({
 }) => {
   const [profileOpen, setProfileOpen] = useState(false);
 
-  const dispatch = useDispatch();
   const navigate = useNavigate();
 
-  const authUser = useSelector((state) => state.auth?.user);
+  const { user: authUser, logout } = useAuth(AUTH_PORTALS.ADMIN);
   const user = userProp || authUser || {};
 
   const userName =
@@ -78,12 +77,12 @@ const AdminHeader = ({
     setProfileOpen(false);
 
     try {
-      await dispatch(logout()).unwrap();
+      await logout(AUTH_PORTALS.ADMIN).unwrap();
     } catch (error) {
-      console.error("Logout request failed:", error);
+      console.error("Admin logout request failed:", error);
     } finally {
       onLogout?.();
-      navigate("/", { replace: true });
+      navigate("/login?role=admin", { replace: true });
     }
   };
 
@@ -108,6 +107,11 @@ const AdminHeader = ({
             <h1 className="truncate text-base font-black tracking-tight text-[var(--text)] sm:text-lg dark:text-foreground">
               {title}
             </h1>
+            {subtitle && (
+              <p className="truncate text-[11px] text-[var(--muted)]">
+                {subtitle}
+              </p>
+            )}
           </div>
         </div>
 
@@ -193,7 +197,7 @@ const AdminHeader = ({
                 <div className="p-1">
                   <Link
                     to="/admin/settings"
-                    onClick={() => setProfileOpen(false)}
+                    onClick={handleProfileClick}
                     className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold text-[var(--text)] transition hover:bg-[var(--soft)] hover:text-[var(--primary)]"
                   >
                     <UserRound size={14} />
