@@ -141,8 +141,19 @@ const Home = ({
       }
     };
 
+    fetchCategories();
+    fetchFeaturedCoupon();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const hasStoreBanners = !!(banners && banners.length > 0);
+
+  useEffect(() => {
+    if (hasStoreBanners) return;
+    let isMounted = true;
     const fetchBanners = async () => {
-      if (banners && banners.length > 0) return;
       try {
         const res = await bannersService.getActive();
         const list = res?.data?.banners || (Array.isArray(res?.data) ? res.data : []) || (Array.isArray(res) ? res : []);
@@ -153,14 +164,11 @@ const Home = ({
         // Hero falls back to curated copy when no banners are loaded
       }
     };
-
-    fetchCategories();
-    fetchFeaturedCoupon();
     fetchBanners();
     return () => {
       isMounted = false;
     };
-  }, [banners]);
+  }, [hasStoreBanners]);
 
   // =========================
   // Add Product To Cart

@@ -13,6 +13,9 @@ import routes from './routes/index.js';
 
 const app = express();
 
+// Behind Render/other reverse proxy: use real client IP (needed for rate limiting)
+app.set('trust proxy', 1);
+
 // Security HTTP headers
 app.use(helmetConfig);
 
